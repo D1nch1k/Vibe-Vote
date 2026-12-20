@@ -1,34 +1,6 @@
-import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
-import { createTrack, fetchTracks, voteTrack } from '../api/tracksApi';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { GENRE_MAX_LENGTH, GENRE_SUGGESTIONS, type TrackItem } from '../shared/types';
-
-const USER_ID_STORAGE_KEY = 'vibevote_user_id';
-
-function getOrCreateUserId(): string {
-  try {
-    const existing = window.localStorage.getItem(USER_ID_STORAGE_KEY);
-    if (existing && existing.trim().length > 0) {
-      return existing;
-    }
-    const generated =
-      typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
-        ? crypto.randomUUID()
-        : `user-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
-    window.localStorage.setItem(USER_ID_STORAGE_KEY, generated);
-    return generated;
-  } catch {
-    return `user-${Date.now()}`;
-  }
-}
-
-function sortTracks(tracks: TrackItem[]): TrackItem[] {
-  return [...tracks].sort((a, b) => {
-    if (b.votes !== a.votes) {
-      return b.votes - a.votes;
-    }
-    return a.createdAt.localeCompare(b.createdAt);
-  });
-}
+import { useTracks } from './useTracks';
 
 function pluralizeRu(count: number, forms: [string, string, string]): string {
   const mod100 = count % 100;
@@ -50,97 +22,53 @@ function formatRank(index: number): string {
 }
 
 export function App() {
-  const [tracks, setTracks] = useState<TrackItem[]>([]);
-  const [isLoading, setIsLoading] = useState(true);
-  const [loadError, setLoadError] = useState<string | null>(null);
+  const {
+    tracks, ready, isLoading, loadError, loadTracks, actionError, setActionError,
+    isSubmitting, isVoting, addTrack, toggleVote,
+  } = useTracks();
 
   const [title, setTitle] = useState('');
   const [artist, setArtist] = useState('');
   const [genre, setGenre] = useState('');
-  const [isSubmitting, setIsSubmitting] = useState(false);
-  const [actionError, setActionError] = useState<string | null>(null);
-
-  const [votingId, setVotingId] = useState<string | null>(null);
   const [flashedId, setFlashedId] = useState<string | null>(null);
-
-  const [userId] = useState<string>(() => getOrCreateUserId());
   const flashTimerRef = useRef<number | null>(null);
 
-  const loadTracks = useCallback(async () => {
-    setIsLoading(true);
-    setLoadError(null);
-    try {
-      const data = await fetchTracks();
-      setTracks(sortTracks(data));
-    } catch (error) {
-      setLoadError(error instanceof Error ? error.message : 'Не удалось загрузить очередь');
-    } finally {
-      setIsLoading(false);
-    }
-  }, []);
-
   useEffect(() => {
-    void loadTracks();
     return () => {
       if (flashTimerRef.current !== null) {
         window.clearTimeout(flashTimerRef.current);
       }
     };
-  }, [loadTracks]);
+  }, []);
 
   const trimmedTitle = title.trim();
   const trimmedArtist = artist.trim();
   const trimmedGenre = genre.trim();
   const canSubmit =
-    trimmedTitle.length > 0 && trimmedArtist.length > 0 && trimmedGenre.length > 0 && !isSubmitting;
+    ready && !isSubmitting && trimmedTitle.length > 0 && trimmedArtist.length > 0 && trimmedGenre.length > 0;
 
   const handleCreateTrack = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
+    if (!ready || isSubmitting) return;
     if (trimmedTitle.length === 0 || trimmedArtist.length === 0 || trimmedGenre.length === 0) {
       setActionError('Заполните название трека, исполнителя и жанр');
       return;
     }
 
-    setIsSubmitting(true);
-    setActionError(null);
-
-    try {
-      const created = await createTrack({ title: trimmedTitle, artist: trimmedArtist, genre: trimmedGenre });
-      setTracks((prev) => sortTracks([...prev, created]));
+    if (await addTrack({ title: trimmedTitle, artist: trimmedArtist, genre: trimmedGenre })) {
       setTitle('');
       setArtist('');
       setGenre('');
-    } catch (error) {
-      setActionError(error instanceof Error ? error.message : 'Не удалось добавить трек');
-    } finally {
-      setIsSubmitting(false);
     }
   };
 
-  const handleVote = async (id: string) => {
-    if (votingId !== null) {
-      return;
+  const handleVote = async (track: TrackItem) => {
+    if (!(await toggleVote(track))) return;
+    if (flashTimerRef.current !== null) {
+      window.clearTimeout(flashTimerRef.current);
     }
-
-    setVotingId(id);
-    setActionError(null);
-
-    try {
-      const { track: updated } = await voteTrack(id, userId);
-      setTracks((prev) => sortTracks(prev.map((item) => (item.id === updated.id ? updated : item))));
-
-      if (flashTimerRef.current !== null) {
-        window.clearTimeout(flashTimerRef.current);
-      }
-      setFlashedId(id);
-      flashTimerRef.current = window.setTimeout(() => {
-        setFlashedId(null);
-      }, 450);
-    } catch (error) {
-      setActionError(error instanceof Error ? error.message : 'Не удалось проголосовать');
-    } finally {
-      setVotingId(null);
-    }
+    setFlashedId(track.id);
+    flashTimerRef.current = window.setTimeout(() => setFlashedId(null), 450);
   };
 
   const totalVotes = tracks.reduce((sum, track) => sum + track.votes, 0);
@@ -262,16 +190,22 @@ export function App() {
         {loadError && (
           <div className="error-banner" role="alert">
             <span>{loadError}</span>
-            <button className="retry-btn" type="button" onClick={() => void loadTracks()}>
-              Повторить
+            <button
+              className="retry-btn"
+              type="button"
+              onClick={() => void loadTracks()}
+              disabled={isLoading}
+              aria-busy={isLoading}
+            >
+              {isLoading ? 'Загрузка…' : 'Повторить'}
             </button>
           </div>
         )}
 
-        {(!loadError || tracks.length > 0 || isLoading) && (
+        {(!loadError || ready) && (
           <section className="queue-section" aria-label="Очередь треков">
             <div className="queue-surface">
-              {isLoading ? (
+              {!ready ? (
                 <div aria-busy="true" aria-label="Загрузка треков">
                   {[0, 1, 2, 3].map((item) => (
                     <div className="skeleton-row" key={item}>
@@ -284,12 +218,13 @@ export function App() {
                     </div>
                   ))}
                 </div>
-              ) : tracks.length === 0 && !loadError ? (
+              ) : tracks.length === 0 ? (
                 <div className="empty-state">Очередь пока пуста. Добавьте первый трек в форме выше.</div>
               ) : (
                 <ol className="queue-list">
                   {tracks.map((track, index) => {
-                    const isVoting = votingId === track.id;
+                    const pending = isVoting(track.id);
+                    const action = track.votedByMe ? 'Отменить голос за' : 'Проголосовать за';
                     const isFlashed = flashedId === track.id;
 
                     return (
@@ -307,18 +242,21 @@ export function App() {
                         </div>
                         <button
                           type="button"
-                          className={`vote-btn${isFlashed ? ' vote-btn--active' : ''}`}
-                          onClick={() => void handleVote(track.id)}
-                          disabled={votingId !== null}
-                          aria-label={`Проголосовать за ${track.title} (${track.votes})`}
+                          className={`vote-btn${track.votedByMe ? ' vote-btn--active' : ''}`}
+                          onClick={() => void handleVote(track)}
+                          disabled={pending}
+                          aria-busy={pending}
+                          aria-pressed={track.votedByMe}
+                          aria-label={`${action} ${track.title} (${track.votes})`}
+                          title={`${action} ${track.title}`}
                         >
                           <svg className="vote-icon" viewBox="0 0 12 12" fill="none" aria-hidden="true">
                             <path
-                              d="M6 2.25L10 6.75H2L6 2.25Z"
+                              d={track.votedByMe ? 'M1 6L2.5 4.5L5 7L10 2L11.5 3.5L5 10Z' : 'M6 2.25L10 6.75H2L6 2.25Z'}
                               fill="currentColor"
                             />
                           </svg>
-                          <span>{isVoting ? '…' : track.votes}</span>
+                          <span>{pending ? '…' : track.votes}</span>
                         </button>
                       </li>
                     );

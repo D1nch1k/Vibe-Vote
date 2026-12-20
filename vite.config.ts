@@ -5,6 +5,9 @@ export default defineConfig({
   plugins: [react()],
   server: {
     host: '127.0.0.1',
+    fs: {
+      deny: ['.env', '.env.*', '*.{crt,pem}', '**/.git/**', '**/data/store.json*'],
+    },
     proxy: {
       '/api': 'http://localhost:3001',
     },

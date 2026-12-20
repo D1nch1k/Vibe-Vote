@@ -1,28 +1,40 @@
 import crypto from 'node:crypto';
 import express, { type Express, type NextFunction, type Request, type Response } from 'express';
 import { GENRE_MAX_LENGTH, type ApiError, type CreateTrackDto, type TrackItem, type VoteResponse } from '../shared/types';
-import { readTracks, updateTracks } from './store';
+import { sortTracks } from '../shared/sortTracks';
+import { guestId } from './guest';
+import { readTracks, updateTracks, type StoredTrack } from './store';
 
 const MAX_TITLE_LENGTH = 80;
 const MAX_ARTIST_LENGTH = 60;
 
-function sortTracks(tracks: TrackItem[]): TrackItem[] {
-  return [...tracks].sort((a, b) => {
-    if (b.votes !== a.votes) {
-      return b.votes - a.votes;
-    }
-    return a.createdAt.localeCompare(b.createdAt);
-  });
+function publicTrack(track: StoredTrack, guest: string): TrackItem {
+  const { id, title, artist, genre, votes, createdAt, voterIds = [] } = track;
+  return { id, title, artist, genre, votes, createdAt, votedByMe: voterIds.includes(guest) };
+}
+
+function normalized(value: string): string {
+  return value.trim().replace(/\s+/gu, ' ').toLowerCase();
 }
 
 export function createApp(storePath: string): Express {
   const app = express();
-  app.use(express.json());
+  app.use('/api', (req, res, next) => {
+    res.set('Cache-Control', 'private, no-store');
+    const hasBody = Number(req.headers['content-length']) > 0 || req.headers['transfer-encoding'];
+    if (hasBody && !req.is('application/json')) {
+      res.status(415).json({ error: 'Тело запроса должно быть в формате application/json' });
+      return;
+    }
+    next();
+  });
+  app.use(express.json({ limit: '100kb' }));
 
-  app.get('/api/tracks', async (_req: Request, res: Response<TrackItem[] | ApiError>, next: NextFunction) => {
+  app.get('/api/tracks', async (req: Request, res: Response<TrackItem[] | ApiError>, next: NextFunction) => {
     try {
+      const guest = guestId(req, res);
       const tracks = await readTracks(storePath);
-      res.json(sortTracks(tracks));
+      res.json(sortTracks(tracks.map((track) => publicTrack(track, guest))));
     } catch (error) {
       next(error);
     }
@@ -60,7 +72,8 @@ export function createApp(storePath: string): Express {
         return;
       }
 
-      const newTrack: TrackItem = {
+      const guest = guestId(req, res);
+      const newTrack: StoredTrack = {
         id: crypto.randomUUID(),
         title,
         artist,
@@ -69,64 +82,79 @@ export function createApp(storePath: string): Express {
         createdAt: new Date().toISOString(),
       };
 
-      const created = await updateTracks(storePath, (tracks) => ({
-        tracks: [...tracks, newTrack],
-        result: newTrack,
-      }));
-
-      res.status(201).json(created);
-    } catch (error) {
-      next(error);
-    }
-  });
-
-  app.post('/api/tracks/:id/vote', async (req: Request, res: Response<VoteResponse | ApiError>, next: NextFunction) => {
-    try {
-      const rawId = req.params.id;
-      const id = Array.isArray(rawId) ? rawId[0] : rawId;
-
-      if (!id) {
-        res.status(404).json({ error: 'Трек не найден' });
-        return;
-      }
-
-      const updatedTrack = await updateTracks<TrackItem | null>(storePath, (tracks) => {
-        const index = tracks.findIndex((item) => item.id === id);
-        if (index === -1) {
-          return { tracks, result: null };
+      const titleKey = normalized(title);
+      const artistKey = normalized(artist);
+      const created = await updateTracks(storePath, (tracks) => {
+        if (tracks.some((track) => normalized(track.title) === titleKey && normalized(track.artist) === artistKey)) {
+          return { tracks, result: false };
         }
-
-        const existing = tracks[index];
-        if (!existing) {
-          return { tracks, result: null };
-        }
-
-        const updated: TrackItem = {
-          ...existing,
-          votes: existing.votes + 1,
-        };
-
-        const nextTracks = [...tracks];
-        nextTracks[index] = updated;
-        return { tracks: nextTracks, result: updated };
+        return { tracks: [...tracks, newTrack], result: true };
       });
 
-      if (!updatedTrack) {
-        res.status(404).json({ error: 'Трек не найден' });
+      if (!created) {
+        res.status(409).json({ error: 'Этот трек уже есть в очереди' });
         return;
       }
-
-      res.status(200).json({ track: updatedTrack });
+      res.status(201).json(publicTrack(newTrack, guest));
     } catch (error) {
       next(error);
     }
   });
 
-  app.use((err: unknown, _req: Request, res: Response<ApiError>, _next: NextFunction) => {
-    if (err instanceof SyntaxError && 'body' in err) {
-      res.status(400).json({ error: 'Некорректный JSON в теле запроса' });
+  async function changeVote(req: Request, res: Response<VoteResponse | ApiError>, next: NextFunction) {
+    try {
+      const guest = guestId(req, res);
+      const add = req.method === 'POST';
+      const result = await updateTracks<StoredTrack | 404 | 409>(storePath, (tracks) => {
+        const existing = tracks.find((track) => track.id === req.params.id);
+        if (!existing) return { tracks, result: 404 };
+        const voters = existing.voterIds ?? [];
+        if (voters.includes(guest) === add) return { tracks, result: 409 };
+
+        // Historical votes have no owner and are never eligible for withdrawal.
+        const updated: StoredTrack = {
+          ...existing,
+          votes: existing.votes + (add ? 1 : -1),
+          voterIds: add ? [...voters, guest] : voters.filter((id) => id !== guest),
+        };
+        if (!Number.isSafeInteger(updated.votes)) throw new Error('Переполнение счётчика голосов');
+        return { tracks: tracks.map((track) => track === existing ? updated : track), result: updated };
+      });
+
+      if (result === 404) {
+        res.status(404).json({ error: 'Трек не найден' });
+        return;
+      }
+      if (result === 409) {
+        res.status(409).json({ error: add ? 'Вы уже голосовали за этот трек' : 'У вас нет голоса за этот трек' });
+        return;
+      }
+      res.json({ track: publicTrack(result, guest) });
+    } catch (error) {
+      next(error);
+    }
+  }
+  app.route('/api/tracks/:id/vote').post(changeVote).delete(changeVote);
+
+  app.use((err: unknown, req: Request, res: Response<ApiError>, next: NextFunction) => {
+    if (res.headersSent) return next(err);
+    const status = err instanceof Error && 'status' in err ? err.status : undefined;
+    if (status === 400) {
+      res.status(400).json({ error: err instanceof SyntaxError ? 'Некорректный JSON в теле запроса' : 'Некорректный запрос' });
       return;
     }
+    if (status === 413) {
+      res.status(413).json({ error: 'Слишком большой объём данных' });
+      return;
+    }
+    if (status === 415) {
+      res.status(415).json({ error: 'Неподдерживаемая кодировка запроса' });
+      return;
+    }
+    const code = err instanceof Error && 'code' in err ? err.code : undefined;
+    const reason = typeof code === 'string' && /^E[A-Z0-9_]{1,30}$/.test(code) ? code :
+      err instanceof SyntaxError ? 'InvalidStoreJSON' : 'InternalError';
+    console.error('VibeVote API 500', { method: req.method, reason });
     res.status(500).json({ error: 'Внутренняя ошибка сервера' });
   });
 

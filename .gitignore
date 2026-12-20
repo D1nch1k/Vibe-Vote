@@ -6,3 +6,4 @@ dist/
 data/*.tmp
 .gigatool/
 data/store.json
+data/store.json.bak

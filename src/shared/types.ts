@@ -27,6 +27,7 @@ export interface TrackItem {
   artist: string;
   genre: string;
   votes: number;
+  votedByMe: boolean;
   createdAt: string;
 }
 
