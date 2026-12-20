@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" fill="none">
+  <style>
+    .bg { fill: #FFFFFF; stroke: #E6E4DD; }
+    .bar { fill: #171614; }
+    .accent { fill: #E85A2A; }
+    @media (prefers-color-scheme: dark) {
+      .bg { fill: #171614; stroke: #2F2D29; }
+      .bar { fill: #F7F6F2; }
+      .accent { fill: #E85A2A; }
+    }
+  </style>
+  <rect class="bg" x="1" y="1" width="30" height="30" rx="7" stroke-width="1.5" />
+  <rect class="bar" x="7" y="14" width="3.5" height="9" rx="1.75" />
+  <rect class="accent" x="14.25" y="8" width="3.5" height="15" rx="1.75" />
+  <rect class="bar" x="21.5" y="11" width="3.5" height="12" rx="1.75" />
+</svg>
